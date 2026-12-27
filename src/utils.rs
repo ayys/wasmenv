@@ -5,7 +5,7 @@ use dirs::{cache_dir, config_dir, data_dir};
 use anyhow::Context;
 use flate2::read::GzDecoder;
 use is_executable::IsExecutable;
-use semver_eq::{Version, VersionReq};
+use semver_eq::{Op, Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use std::fs::{create_dir_all, File};
 use std::io::{copy, Write};
@@ -51,14 +51,6 @@ impl Release {
             .find(|asset| asset.name == filename)
             .map(|asset| &asset.browser_download_url)
             .map(|x| x.as_str())
-    }
-
-    pub fn filename(&self) -> Option<String> {
-        let filename = get_filename_for_system_architecture(OS, ARCH);
-        self.assets
-            .iter()
-            .find(|asset| asset.name == filename)
-            .map(|asset| format!("{}-{}", self.version(), asset.name))
     }
 
     pub fn published_time(&self) -> String {
@@ -198,14 +190,18 @@ pub fn wasmenv_data_dir() -> anyhow::Result<PathBuf> {
         .join("wasmenv"))
 }
 
-pub fn download_wasmer_to_cache(release: &Release) -> anyhow::Result<PathBuf> {
+fn archive_path(cache_dir: &Path, version: &Version) -> PathBuf {
+    let filename = get_filename_for_system_architecture(OS, ARCH);
+    cache_dir.join(format!("{version}-{filename}"))
+}
+
+fn download_wasmer_to_cache(release: &Release) -> anyhow::Result<PathBuf> {
     let url = release
         .download_url()
         .expect("Download url for wasmer release");
-    let filename = release.filename().expect("Filename for wasmer release");
-    let filepath = wasmenv_cache_dir()?.join(filename);
+    let filepath = archive_path(&wasmenv_cache_dir()?, &release.version());
 
-    if filepath.exists() {
+    if filepath.is_file() {
         return Ok(filepath);
     }
     println!("downloading to {}", filepath.to_str().unwrap());
@@ -225,8 +221,14 @@ pub fn download_wasmer_to_cache(release: &Release) -> anyhow::Result<PathBuf> {
     Ok(filepath)
 }
 
-pub fn download_and_install_wasmer(release: &Release, dest_dir: &PathBuf) -> anyhow::Result<()> {
-    let filepath = download_wasmer_to_cache(release)?;
+pub fn download_and_install_wasmer(
+    release: &InstallSource,
+    dest_dir: &PathBuf,
+) -> anyhow::Result<()> {
+    let filepath = match release {
+        InstallSource::Cached { path, .. } => path.clone(),
+        InstallSource::Remote(release) => download_wasmer_to_cache(release)?,
+    };
 
     let progress_bar = create_progress_bar(format!("Installing wasmer {}...", release.version()));
 
@@ -335,12 +337,59 @@ pub fn verify_wasmenv_is_in_path() -> anyhow::Result<()> {
     }
 }
 
+pub enum InstallSource {
+    Cached { version: Version, path: PathBuf },
+    Remote(Release),
+}
+
+impl InstallSource {
+    pub fn version(&self) -> Version {
+        match self {
+            Self::Cached { version, .. } => version.clone(),
+            Self::Remote(release) => release.version(),
+        }
+    }
+}
+
+fn exact_version(req: &VersionReq) -> Option<Version> {
+    let [cmp] = req.comparators.as_slice() else {
+        return None;
+    };
+    if cmp.op != Op::Exact {
+        return None;
+    }
+    let mut version = Version::new(cmp.major, cmp.minor?, cmp.patch?);
+    version.pre = cmp.pre.clone();
+    Some(version)
+}
+
 pub fn release_to_install(
     version: &Option<VersionReq>,
     install_prerelease: bool,
-) -> anyhow::Result<Option<Release>> {
-    // match exact by default
-    let mut releases = list_releases_interactively()?;
+) -> anyhow::Result<Option<InstallSource>> {
+    resolve_release(
+        version.as_ref(),
+        install_prerelease,
+        &wasmenv_cache_dir()?,
+        list_releases_interactively,
+    )
+}
+
+fn resolve_release(
+    version: Option<&VersionReq>,
+    install_prerelease: bool,
+    cache_dir: &Path,
+    fetch: impl FnOnce() -> Result<Vec<Release>, reqwest::Error>,
+) -> anyhow::Result<Option<InstallSource>> {
+    // Partial versions and ranges still need the release list to pick the latest match.
+    if let Some(version) = version.and_then(exact_version) {
+        let path = archive_path(cache_dir, &version);
+        if (install_prerelease || version.pre.is_empty()) && path.is_file() {
+            return Ok(Some(InstallSource::Cached { version, path }));
+        }
+    }
+
+    let mut releases = fetch()?;
     if !install_prerelease {
         releases.retain(|rel| !rel.prerelease);
     }
@@ -349,13 +398,63 @@ pub fn release_to_install(
     } else {
         releases.first().cloned()
     };
-    Ok(release)
+    Ok(release.map(InstallSource::Remote))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn exact_release_uses_cached_archive_without_fetching() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let asset = get_filename_for_system_architecture(OS, ARCH);
+        for (spec, expected, prerelease) in [
+            ("4.3.2", "4.3.2", false),
+            ("=4.3.2", "4.3.2", false),
+            ("4.3.2-rc.1", "4.3.2-rc.1", true),
+        ] {
+            let archive = dir.path().join(format!("{expected}-{asset}"));
+            File::create(&archive)?;
+            let req = VersionReq::parse(spec)?;
+            let source = resolve_release(Some(&req), prerelease, dir.path(), || {
+                panic!("unexpected release lookup for {spec}")
+            })?;
+            let Some(InstallSource::Cached { version, path }) = source else {
+                panic!("expected a cached archive for {spec}")
+            };
+            assert_eq!(version.to_string(), expected);
+            assert_eq!(path, archive);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fetches_releases_for_misses_and_non_exact_requests() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for version in ["4.3.2", "4.3.2-rc.1"] {
+            File::create(archive_path(dir.path(), &Version::parse(version)?))?;
+        }
+        for spec in [
+            None,
+            Some("4.3"),
+            Some("^4.3.2"),
+            Some("*"),
+            Some("4.3.3"),
+            Some("4.3.2-rc.1"),
+        ] {
+            let req = spec.map(VersionReq::parse).transpose()?;
+            let mut fetched = false;
+            let source = resolve_release(req.as_ref(), false, dir.path(), || {
+                fetched = true;
+                Ok(vec![])
+            })?;
+            assert!(fetched, "expected release lookup for {spec:?}");
+            assert!(source.is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_wasmenv_config_dir() -> anyhow::Result<()> {

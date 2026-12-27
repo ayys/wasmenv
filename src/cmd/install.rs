@@ -6,10 +6,10 @@ use semver_eq::VersionReq;
 
 use crate::utils::{
     download_and_install_wasmer, find_current_wasmer, release_to_install,
-    verify_wasmenv_is_in_path, wasmenv_data_dir, Release,
+    verify_wasmenv_is_in_path, wasmenv_data_dir, InstallSource,
 };
 
-fn check_release_already_installed(release: &Release) -> anyhow::Result<()> {
+fn check_release_already_installed(release: &InstallSource) -> anyhow::Result<()> {
     let current_version = find_current_wasmer();
     if let Some(current_version) = current_version {
         if release.version() == current_version {
@@ -25,7 +25,7 @@ fn check_release_already_installed(release: &Release) -> anyhow::Result<()> {
 fn install_version(
     version: Option<VersionReq>,
     install_prerelease: bool,
-) -> anyhow::Result<Release> {
+) -> anyhow::Result<InstallSource> {
     verify_wasmenv_is_in_path()?;
 
     let release = match release_to_install(&version, install_prerelease)? {
